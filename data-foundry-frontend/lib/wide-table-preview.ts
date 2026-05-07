@@ -1,0 +1,200 @@
+import type { WideTable, WideTableRecord, ColumnDefinition } from "@/lib/types";
+import { buildBusinessDateSlots } from "@/lib/business-date";
+import { hasWideTableBusinessDateDimension } from "@/lib/wide-table-mode";
+
+export function getWideTableDimensionBindingKey(
+  wideTable: WideTable,
+  source: Record<string, unknown>,
+): string {
+  const segments = wideTable.schema.columns
+    .filter((column) => column.category === "dimension" && !column.isBusinessDate)
+    .map((column) => `${column.name}:${String(source[column.name] ?? "")}`);
+
+  return segments.length > 0 ? segments.join("|") : "__singleton__";
+}
+
+export function generateWideTablePreviewRecordsFromDimensionRows(
+  wideTable: WideTable,
+  dimensionRows: Array<Record<string, string>>,
+  existingRecords: WideTableRecord[] = [],
+  allExistingRecords: WideTableRecord[] = existingRecords,
+): { records: WideTableRecord[]; totalCount: number } {
+  const usesBusinessDateAxis = hasWideTableBusinessDateDimension(wideTable);
+  const businessDateFieldName = wideTable.schema.columns.find((column) => column.isBusinessDate)?.name ?? "biz_date";
+  const dimensionColumns = wideTable.schema.columns.filter(
+    (column) => column.category === "dimension" && !column.isBusinessDate,
+  );
+  const attributeColumns = wideTable.schema.columns.filter((column) => column.category === "attribute");
+  const attributeBindings = buildAttributeBindings(wideTable, existingRecords, attributeColumns);
+
+  const totalCount = dimensionRows.length;
+  if (totalCount === 0) {
+    return { records: [], totalCount: 0 };
+  }
+
+  const fallbackBusinessDate = usesBusinessDateAxis
+    ? (buildBusinessDateSlots(wideTable.businessDateRange).find((d) => d != null) ?? null)
+    : null;
+
+  const records: WideTableRecord[] = [];
+  const existingRowIdsByBinding = buildExistingRowIdsByBinding(
+    wideTable,
+    existingRecords,
+    dimensionColumns,
+    usesBusinessDateAxis,
+  );
+  let nextRowId = Math.max(
+    0,
+    ...allExistingRecords
+      .filter((record) => record.wideTableId === wideTable.id)
+      .map((record) => Number(record.ROW_ID ?? record.id) || 0),
+  ) + 1;
+
+  for (const row of dimensionRows) {
+    const dimensionValues = Object.fromEntries(
+      dimensionColumns.map((column) => [column.name, String(row[column.name] ?? "").trim()]),
+    );
+    const businessDate = usesBusinessDateAxis
+      ? String(row[businessDateFieldName] ?? row.BIZ_DATE ?? "").trim() || (fallbackBusinessDate ?? "")
+      : null;
+
+    const previewKey = buildPreviewRecordKey(wideTable, businessDate, dimensionValues);
+    const rowId = existingRowIdsByBinding.get(previewKey) ?? nextRowId;
+    const record: WideTableRecord = {
+      id: rowId,
+      wideTableId: wideTable.id,
+    };
+    const bindingKey = getWideTableDimensionBindingKey(wideTable, dimensionValues);
+    const bindingAttributes = attributeBindings.get(bindingKey);
+
+    for (const column of wideTable.schema.columns) {
+      record[column.name] = buildColumnPreviewValue(
+        column,
+        rowId,
+        usesBusinessDateAxis ? businessDate : null,
+        dimensionValues,
+        bindingAttributes?.[column.name],
+      );
+    }
+
+    records.push(record);
+    if (!existingRowIdsByBinding.has(previewKey)) {
+      nextRowId += 1;
+    }
+  }
+
+  return { records, totalCount };
+}
+
+function buildExistingRowIdsByBinding(
+  wideTable: WideTable,
+  existingRecords: WideTableRecord[],
+  dimensionColumns: ColumnDefinition[],
+  usesBusinessDateAxis: boolean,
+): Map<string, number> {
+  const rowIdsByBinding = new Map<string, number>();
+  const businessDateFieldName = wideTable.schema.columns.find((column) => column.isBusinessDate)?.name ?? "biz_date";
+
+  for (const record of existingRecords) {
+    if (record.wideTableId !== wideTable.id) {
+      continue;
+    }
+
+    const rowId = Number(record.ROW_ID ?? record.id);
+    if (!Number.isFinite(rowId)) {
+      continue;
+    }
+
+    const businessDate = usesBusinessDateAxis
+      ? String(record[businessDateFieldName] ?? record.BIZ_DATE ?? "")
+      : null;
+    const dimensionValues = Object.fromEntries(
+      dimensionColumns.map((column) => [column.name, String(record[column.name] ?? "")]),
+    );
+    const previewKey = buildPreviewRecordKey(wideTable, businessDate, dimensionValues);
+
+    if (!rowIdsByBinding.has(previewKey)) {
+      rowIdsByBinding.set(previewKey, rowId);
+    }
+  }
+
+  return rowIdsByBinding;
+}
+
+function buildPreviewRecordKey(
+  wideTable: WideTable,
+  businessDate: string | null,
+  dimensionValues: Record<string, string>,
+): string {
+  const businessDateKey = hasWideTableBusinessDateDimension(wideTable)
+    ? (businessDate ?? "")
+    : "__full_table__";
+  return `${businessDateKey}::${getWideTableDimensionBindingKey(wideTable, dimensionValues)}`;
+}
+
+function buildColumnPreviewValue(
+  column: ColumnDefinition,
+  rowId: number,
+  businessDate: string | null,
+  dimensionValues: Record<string, string>,
+  attributeValue?: unknown,
+): string | number | boolean | null {
+  if (column.category === "id") {
+    return rowId;
+  }
+
+  if (column.isBusinessDate) {
+    return businessDate;
+  }
+
+  if (column.category === "dimension") {
+    return dimensionValues[column.name] ?? null;
+  }
+
+  if (column.category === "attribute") {
+    if (attributeValue !== undefined) {
+      return attributeValue as string | number | boolean | null;
+    }
+    return defaultAttributeValue(column);
+  }
+
+  return null;
+}
+
+function buildAttributeBindings(
+  wideTable: WideTable,
+  existingRecords: WideTableRecord[],
+  attributeColumns: ColumnDefinition[],
+): Map<string, Record<string, unknown>> {
+  const bindings = new Map<string, Record<string, unknown>>();
+
+  for (const record of existingRecords) {
+    if (record.wideTableId !== wideTable.id) {
+      continue;
+    }
+
+    const bindingKey = getWideTableDimensionBindingKey(wideTable, record);
+    if (bindings.has(bindingKey)) {
+      continue;
+    }
+
+    bindings.set(
+      bindingKey,
+      Object.fromEntries(attributeColumns.map((column) => [column.name, record[column.name] ?? defaultAttributeValue(column)])),
+    );
+  }
+
+  return bindings;
+}
+
+function defaultAttributeValue(column: ColumnDefinition): string | number | boolean {
+  if (column.type === "BOOLEAN") {
+    return false;
+  }
+
+  if (column.type === "NUMBER" || column.type === "INTEGER") {
+    return 0;
+  }
+
+  return "待补充";
+}

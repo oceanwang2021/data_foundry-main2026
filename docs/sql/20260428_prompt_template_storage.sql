@@ -1,0 +1,18 @@
+-- Prompt template storage note
+-- Date: 2026-04-28
+--
+-- No ALTER TABLE is required for this change.
+--
+-- Prompt templates, query templates, background templates, and placeholder schemas
+-- are stored inside the existing JSON column:
+--
+--   wide_tables.indicator_groups_json
+--
+-- The existing schema already contains this column:
+--
+--   indicator_groups_json JSON NULL
+--
+-- If a future rollout needs SQL-level indexing or auditing, add dedicated columns
+-- or a prompt history table in a separate migration. The current implementation
+-- intentionally keeps storage compatible with the existing framework and schema.
+
